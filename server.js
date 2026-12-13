@@ -198,6 +198,16 @@ async function handleTts(req, res, body, ip) {
 }
 
 // ------------------------------------------------------------------ routes --
+/** Support line for the in-app Help sheet: SUPPORT_PHONE (tel: link) and SUPPORT_WHATSAPP (wa.me link). null when neither is set. */
+function supportConfig() {
+  const digits = (v) => String(v || '').replace(/[^\d+]/g, '').replace(/(?!^)\+/g, '');
+  const phone = digits(process.env.SUPPORT_PHONE);
+  let wa = digits(process.env.SUPPORT_WHATSAPP).replace(/^\+/, '');
+  if (/^[6-9]\d{9}$/.test(wa)) wa = '91' + wa; // wa.me needs the country code; a bare Indian mobile number gets +91
+  const out = { phone: /^\+?\d{6,15}$/.test(phone) ? phone : null, whatsapp: /^\d{8,15}$/.test(wa) ? wa : null };
+  return out.phone || out.whatsapp ? out : null;
+}
+
 const routes = {
   'GET /api/health': async () => {
     let storage = 'ok';
@@ -208,6 +218,8 @@ const routes = {
   'GET /api/config': async () => ({
     version: pkg.version,
     orderState: KB.ORDER_STATE,
+    // the money rules of a parts order: minimum, delivery fee and the total above which delivery is free
+    orderRules: (({ minOrder, deliveryFee, freeAbove }) => ({ minOrder, deliveryFee, freeAbove }))(require('./lib/ops').cfg()),
     states: KB.STATES,
     parts: KB.PARTS.map(({ aliases, ...p }) => p),
     symptomChips: KB.SYMPTOM_CHIPS,
@@ -216,12 +228,15 @@ const routes = {
     catalogue: { source: catalogue.source, parts: catalogue.count },
     // the Maps key is public by design: restrict it to your domain in Google Cloud
     mapsKey: process.env.GOOGLE_MAPS_API_KEY || null,
+    support: supportConfig(),
     payments: { online: pay.enabled(), keyId: pay.keyId(), offline: pay.OFFLINE_METHODS },
     credit: require('./lib/credit').enabled() ? { ...require('./lib/credit').limits(), checkoutNote: process.env.CREDIT_CHECKOUT_NOTE === '1' } : (process.env.CREDIT_CHECKOUT_NOTE === '1' ? { checkoutNote: true } : null),
     push: require('./lib/push').enabled(),
     ai: require('./lib/llm').enabled() ? { freeLimit: Number(process.env.AI_FREE_PER_MONTH === undefined || process.env.AI_FREE_PER_MONTH === '' ? 3 : process.env.AI_FREE_PER_MONTH) } : null,
-    agent: require('./lib/agent').enabled(),
+    assistant: require('./lib/assistant/routes').enabled(),
     signIn: { sms: auth.smsConfigured(), whatsapp: auth.waConfigured(), demoCodes: process.env.OTP_DEMO === '1' },
+    // fleet and rider sign-ups stay invitation-only until the owner opens them: OPEN_SIGNUPS=fleet,rider
+    signups: String(process.env.OPEN_SIGNUPS || '').split(',').map((x) => x.trim()).filter((x) => ['fleet', 'rider'].includes(x)),
     // speech-to-text through our server (Wispr Flow first). null = the browser's own recognition is used.
     demo: require('./lib/demo').enabled() ? { personas: require('./lib/demo').PERSONAS } : null,
     stt: stt.providers().length ? { providers: stt.providers(), primary: stt.providers()[0] } : null,
@@ -244,14 +259,40 @@ const routes = {
   'POST /api/diagnose': async (b) => {
     const text = str(b.text, 400);
     need(text, 'text_required');
-    return engine.diagnose({ text, vehicleText: str(b.vehicleText, 80), whenText: str(b.whenText, 80), state: str(b.state, 40) });
+    const r = engine.diagnose({ text, vehicleText: str(b.vehicleText, 80), whenText: str(b.whenText, 80), state: str(b.state, 40) });
+    const mv = r && r.status === 'danger' ? require('./lib/assistant/safety').movingAdvice([text, str(b.whenText, 80)].join(' '), r.symptom && r.symptom.id, str(b.vehicleText, 80) || (r.vehicle && r.vehicle.name) || '') : null; // air or hydraulic steps by vehicle
+    return mv ? { ...r, ...mv } : r; // brakes gone while still moving: keep the engine on, pump the brake, gears down
   },
 
   'POST /api/parse-order': async (b) => {
     const text = str(b.text, 400);
     need(text, 'text_required');
     const r = engine.parseOrder(text);
-    return { ...r, matches: r.matches.map(({ aliases, ...p }) => p) };
+    const out = { ...r, matches: r.matches.map(({ aliases, ...p }) => p) };
+    // Rules found nothing: ask the AI model to pick the right part from the priced list + the CI catalogue.
+    if (!out.matches.length && !out.catalogue.length) {
+      const llm = require('./lib/llm');
+      if (llm.inventoryReady()) {
+        try {
+          const v = L.detectVehicle(text);
+          const cands = KB.PARTS.map((p) => `id:${p.id} — ${p.en} / ${p.hi}`)
+            .concat(catalogue.search(text, v ? v.id : null, { limit: 10 }).map((c) => `code:${c.code} — ${c.name}${c.spec ? ' (' + c.spec + ')' : ''}`));
+          const pick = await llm.parsePart(text, cands);
+          const part = KB.PARTS.find((p) => p.id === pick.pick);
+          if (part) {
+            out.matches = [part].map(({ aliases, ...p }) => p);
+            out.clear = true;
+            out.qty = pick.qty;
+            if (!out.vehicle && pick.vehicle) out.vehicle = pick.vehicle;
+            out.ai = true;
+          } else {
+            const cat = catalogue.search(text, v ? v.id : null, { limit: 10 }).find((c) => c.code === pick.pick);
+            if (cat) { out.catalogue = [cat]; out.qty = pick.qty; out.ai = true; }
+          }
+        } catch (e) { /* the model is unavailable or unsure: hand back the (empty) rule result and let the voice flow retry */ }
+      }
+    }
+    return out;
   },
 
   'POST /api/parse-job': async (b) => {
@@ -264,6 +305,8 @@ const routes = {
   'GET /api/catalogue': async (b, req, ip, url) => {
     const q = (url.searchParams.get('q') || '').slice(0, 120);
     const vehicle = (url.searchParams.get('vehicle') || '').slice(0, 20) || null;
+    const code = (url.searchParams.get('code') || '').slice(0, 20);
+    if (code) { const one = catalogue.get(code); return { vehicle, parts: one ? [one] : [] }; } // one part by its code (an order sheet opened on it)
     need(q || vehicle, 'query_required');
     if (!q) return { vehicle, parts: catalogue.forVehicle(vehicle).slice(0, 100) };
     return { vehicle, parts: catalogue.search(q, vehicle, { limit: 20 }) };
@@ -288,9 +331,12 @@ const routes = {
     need(str(b.owner, 60), 'owner_required');
     need(str(b.vehicle, 60), 'vehicle_required');
     need(amount >= 1 && amount <= 500000, 'bad_amount');
+    // the work as the mechanic said it, plus both languages when it is a known part ("replaced clutch plate" / "क्लच प्लेट बदली"),
+    // so the mechanic's history and the driver's service book can show it in each reader's language
+    const wi = b.workI18n && typeof b.workI18n === 'object' ? { hi: str(b.workI18n.hi, 120), en: str(b.workI18n.en, 120) } : null;
     const job = await store.add('services', {
       id: await store.nextId('SV'), mechanicId: u.id, owner: str(b.owner, 60), vehicle: str(b.vehicle, 60),
-      work: str(b.work, 120), partId: str(b.partId, 40), amount, createdAt: new Date().toISOString(),
+      work: str(b.work, 120), ...(wi && wi.hi && wi.en ? { workI18n: wi } : {}), partId: str(b.partId, 40), amount, createdAt: new Date().toISOString(),
     });
     return [201, job];
   },
@@ -331,7 +377,9 @@ const routes = {
     const byState = {};
     waitlist.forEach((w) => { byState[w.state] = (byState[w.state] || 0) + 1; });
     const fb = {};
-    feedback.forEach((f) => { fb[f.symptom] = fb[f.symptom] || { symptom: f.symptom, helpful: 0, notHelpful: 0 }; fb[f.symptom][f.helpful ? 'helpful' : 'notHelpful'] += 1; });
+    // the admin reads symptoms by name, not by id
+    const symLabel = (id) => { const k = KB.SYMPTOMS.find((x) => x.id === id); return k ? { hi: k.hi, en: k.en } : null; };
+    feedback.forEach((f) => { fb[f.symptom] = fb[f.symptom] || { symptom: f.symptom, label: symLabel(f.symptom), helpful: 0, notHelpful: 0 }; fb[f.symptom][f.helpful ? 'helpful' : 'notHelpful'] += 1; });
     return { totals, waitlistByState: byState, waitlist, orders, jobs, feedback: Object.values(fb), storage: store.kind };
   },
 
@@ -357,6 +405,33 @@ Object.entries(routes).forEach(([k, h]) => { const [m, p] = k.split(' '); route(
 const platformDeps = { store, HttpError, need, str, limiter, KB, route };
 require('./lib/demo').attach(platformDeps); // pitch demo data and autopilot, only when DEMO_MODE=1
 registerPlatform(route, platformDeps);
+/**
+ * Calls an API handler from inside the server as `user` (the assistant's tools use it), so ownership, prices and limits
+ * are checked exactly as for the app's own buttons. Returns { status, data }; throws the handler's HttpError.
+ */
+async function internal(user, method, target, body) {
+  const url = new URL(target, 'http://internal');
+  const hit = match(method, url.pathname);
+  if (!hit.handler) throw new HttpError(404, 'not_found');
+  const ctx = { req: { headers: {}, socket: {} }, res: null, ip: 'internal:' + (user && user.id), url, params: hit.params, user, secure: true, setCookie: () => {}, body: body || {}, internal: true };
+  const out = await hit.handler(ctx);
+  const [status, data] = Array.isArray(out) && typeof out[0] === 'number' ? out : [200, out];
+  return { status, data };
+}
+/** A server-sent event stream on this request: send(event, data), end(). Keeps proxies from closing a quiet stream. */
+function openStream(c) {
+  const { req, res } = c;
+  res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store, no-transform', 'X-Accel-Buffering': 'no', Connection: 'keep-alive', ...securityHeaders(req) });
+  let open = true;
+  res.on('close', () => { open = false; });
+  const ping = setInterval(() => { if (open) res.write(': ping\n\n'); }, 15000);
+  return {
+    send(event, data) { if (open) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); },
+    end() { clearInterval(ping); if (open) res.end(); open = false; },
+  };
+}
+const assistantRoutes = require('./lib/assistant/routes');
+assistantRoutes(route, { ...platformDeps, internal, openStream });
 function match(method, pathname) {
   let known = false;
   for (const r of table) {
@@ -455,8 +530,9 @@ const server = http.createServer(async (req, res) => {
         setCookie: (v) => res.setHeader('Set-Cookie', v),
       };
       if (isWebhook) ctx.raw = await readRaw(req);
-      ctx.body = req.method === 'POST' && !isWebhook ? await readBody(req, url.pathname === '/api/stt' ? 2.5 * 1024 * 1024 : (url.pathname === '/api/diagnose-ai' || url.pathname === '/api/agent/turn') ? Number(process.env.AI_MEDIA_MAX_MB || 10) * 1024 * 1024 : url.pathname === '/api/kyc' ? 6 * 1024 * 1024 : url.pathname === '/api/vehicles/identify' ? 7 * 1024 * 1024 : 50 * 1024) : {};
+      ctx.body = req.method === 'POST' && !isWebhook ? await readBody(req, url.pathname === '/api/stt' ? 2.5 * 1024 * 1024 : (url.pathname === '/api/diagnose-ai' || url.pathname === '/api/assistant/turn') ? Number(process.env.AI_MEDIA_MAX_MB || 10) * 1024 * 1024 : url.pathname === '/api/kyc' ? 6 * 1024 * 1024 : url.pathname === '/api/vehicles/identify' ? 7 * 1024 * 1024 : 50 * 1024) : {};
       const out = await hit.handler(ctx);
+      if (out && out.__streamed) return; // the handler wrote its own event stream
       if (out && out.__raw !== undefined) return send(req, res, 200, out.__raw, out.__type);
       const [code, payload] = Array.isArray(out) && typeof out[0] === 'number' ? out : [200, out];
       return send(req, res, code, payload);
@@ -477,7 +553,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.headersTimeout = 15000;
-server.requestTimeout = 20000;
+server.requestTimeout = 130000; // photo, voice and KYC uploads on 2G take a while (the app waits up to 120 s)
 
 // Vercel's zero-config Node mode loads the bundled entry as a module and proxies
 // requests to whatever port the server listens on, so the listen() must fire there

@@ -87,6 +87,9 @@ test('admin approves mechanics, shop and rider; only admins can', async () => {
   assert.strictEqual((await mech.api('/api/mechanic/status', { online: true, ...RAIPUR })).data.error, 'not_approved');
   assert.strictEqual((await cust.api('/api/admin/users/' + mech.user.id, { approved: true })).status, 403);
   for (const p of [mech, mech2, shop, shop2, rider]) assert.strictEqual((await admin.api('/api/admin/users/' + p.user.id, { approved: true })).data.approved, true);
+  // the far mechanic keeps a tight 10 km radius so the out-of-range dispatch case stays testable
+  // under the 10000 km platform default
+  assert.strictEqual((await mech2.api('/api/me', { radiusKm: 10 })).data.radiusKm, 10);
   assert.strictEqual((await mech.api('/api/mechanic/status', { online: true, ...NEAR })).data.online, true);
   assert.strictEqual((await mech2.api('/api/mechanic/status', { online: true, ...FAR })).data.online, true);
 });
@@ -119,10 +122,16 @@ test('one mechanic wins the job, then both share live location and see the arriv
     assert.strictEqual((await mech.api(`/api/jobs/${job.id}/accept`, {})).status, 200);
   }
   const forMech = (await mech.api('/api/jobs/' + job.id)).data;
+  const retry = await mech.api(`/api/jobs/${job.id}/accept`, {});
+  assert.strictEqual(retry.status, 200, 'retrying your own accepted job is not another mechanic taking it');
+  assert.strictEqual(retry.data.mechanic.id, mech.user.id);
+  assert.deepStrictEqual(retry.data.timeline, forMech.timeline, 'retry does not accept or notify again');
+  assert.strictEqual((await mech2.api(`/api/jobs/${job.id}/accept`, {})).data.error, 'already_taken');
   assert.strictEqual(forMech.customer.phone, '9811111111', 'mechanic gets the phone after accepting');
   assert.deepStrictEqual([forMech.customerLoc.lat, forMech.customerLoc.lng], [RAIPUR.lat, RAIPUR.lng], 'and the exact location');
   assert.match(forMech.directions, /google\.com\/maps\/dir/);
   assert.strictEqual((await mech.api(`/api/jobs/${job.id}/status`, { status: 'en_route' })).data.status, 'en_route');
+  assert.strictEqual((await mech.api(`/api/jobs/${job.id}/accept`, {})).data.status, 'en_route', 'an old alert must not reset job progress');
   const moved = await mech.api(`/api/jobs/${job.id}/location`, { lat: 21.2450, lng: 81.6310, acc: 12 });
   assert.ok(moved.data.km < 1);
   const view = (await cust.api('/api/jobs/' + job.id)).data;
@@ -166,13 +175,26 @@ test('mechanic bills; customer pays part online (signature checked) and the rest
   assert.strictEqual(badHook.status, 400);
   const hook = await fetch(base + '/api/payments/razorpay/webhook', { method: 'POST', headers: { 'content-type': 'application/json', 'x-razorpay-signature': wsig }, body: event });
   assert.strictEqual(hook.status, 200);
-  const done = (await cust.api('/api/jobs/' + job.id)).data;
-  assert.strictEqual(done.paidAmount, 3600);
-  assert.strictEqual(done.status, 'completed');
-  assert.strictEqual((await mech.api(`/api/jobs/${job.id}/location`, { lat: 21.25, lng: 81.63 })).data.error, 'tracking_stopped', 'live location stops when the job ends');
-  // the customer confirms the cash the mechanic recorded
+  let done = (await cust.api('/api/jobs/' + job.id)).data;
+  assert.deepStrictEqual([done.paidAmount, done.pendingAmount, done.status, done.payState], [3000, 600, 'billed', 'confirming'], 'the webhook counted once; the cash waits for the customer');
+  // the customer confirms the cash the mechanic recorded: only now is the repair finished
   assert.strictEqual((await mech.api(`/api/payments/${cash.data.id}/confirm`, {})).status, 403);
   assert.strictEqual((await cust.api(`/api/payments/${cash.data.id}/confirm`, {})).data.status, 'confirmed');
+  assert.strictEqual((await cust.api(`/api/payments/${cash.data.id}/confirm`, {})).data.status, 'confirmed', 'a second tap is harmless');
+  done = (await cust.api('/api/jobs/' + job.id)).data;
+  assert.strictEqual(done.paidAmount, 3600);
+  assert.strictEqual(done.status, 'completed');
+  assert.strictEqual((await mech.api(`/api/jobs/${job.id}/accept`, {})).data.error, 'bad_transition', 'an old alert cannot reopen a completed job');
+  assert.strictEqual((await mech.api(`/api/jobs/${job.id}/location`, { lat: 21.25, lng: 81.63 })).data.error, 'tracking_stopped', 'live location stops when the job ends');
+});
+
+test('accepting a cancelled job does not claim another mechanic took it', async () => {
+  const r = await cust.api('/api/jobs', { problem: 'Flat tyre', vehicle: 'Tata Ace', loc: RAIPUR });
+  assert.strictEqual(r.status, 201);
+  assert.strictEqual((await cust.api(`/api/jobs/${r.data.id}/status`, { status: 'cancelled' })).status, 200);
+  const accept = await mech.api(`/api/jobs/${r.data.id}/accept`, {});
+  assert.strictEqual(accept.status, 409);
+  assert.strictEqual(accept.data.error, 'bad_transition');
 });
 
 test('ratings: both sides rate once, only after the job is finished', async () => {
